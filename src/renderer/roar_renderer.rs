@@ -590,10 +590,25 @@ impl RoarRenderer {
             self.group_scratch.fill(0.0);
 
             for active_rdr in renderers {
-                self.renderer_scratch.fill(0.0);
+                // A single object has at most one contribution per output sample.
+                // Keep the original order, queue and clock for every element. Use
+                // scratch for subframes, element gain automation and other routes.
+                let whole_mono = output_layout != OutputLayout::Binaural
+                    && self.object_position_metadata_samples == self.config.samples_per_channel()
+                    && active_rdr.element_id.is_some_and(|id| {
+                        !self.element_gains.contains_key(&id)
+                            && matches!(active_elements.get(&id),
+                                Some(AudioElementConfig::ObjectBased(c)) if c.num_objects().get() == 1)
+                    });
+                let target = if whole_mono {
+                    &mut self.group_scratch
+                } else {
+                    self.renderer_scratch.fill(0.0);
+                    &mut self.renderer_scratch
+                };
                 let mut scratch_slices_array: [&mut [f32]; MAX_OUTPUT_CHANNELS] =
                     std::array::from_fn(|_| &mut [] as &mut [f32]);
-                let mut chunks = self.renderer_scratch.chunks_exact_mut(samples);
+                let mut chunks = target.chunks_exact_mut(samples);
                 for slice in scratch_slices_array.iter_mut().take(out_channels) {
                     *slice = chunks.next().ok_or(OarError::InvalidParameter)?;
                 }
@@ -611,6 +626,9 @@ impl RoarRenderer {
                         .map(|&(_, data)| data)
                         .ok_or(OarError::InvalidParameter)?;
                     active_rdr.renderer.render(elem_input, &mut renderer_scratch_buf)?;
+                    if whole_mono {
+                        continue;
+                    }
                     if let Some(gains) = self.element_gains.get_mut(&elem_id) {
                         for param in gains.values_mut() {
                             generate_gain_multipliers(param, samples, &mut self.gain_scratch_buf);
@@ -925,6 +943,44 @@ mod test {
 
         expect_that!(result, ok(eq(())));
         expect_true!(renderer.element_gains.is_empty());
+    }
+
+    #[gtest]
+    fn mixes_single_objects_across_whole_blocks_and_subframes() {
+        use crate::common::definitions::{ObjectBasedConfig, PolarCoordinate};
+
+        let samples = Samples::new(8).unwrap();
+        let config =
+            Config::new(OutputLayout::Stereo, samples, SampleRate::new(48000).unwrap()).unwrap();
+        let mut renderer = RoarRenderer::create(&config).unwrap();
+        let group = renderer.add_audio_group().unwrap();
+        let element = AudioElementConfig::ObjectBased(ObjectBasedConfig::new(1, None).unwrap());
+        renderer.add_element(group, 1, &element).unwrap();
+        renderer.add_element(group, 2, &element).unwrap();
+        let positions =
+            ObjectPosition::Polar(vec![PolarCoordinate::new_from_floats(0.0, 0.0, 1.0).unwrap()]);
+        let first = [&[0.25f32; 8][..]];
+        let second = [&[0.5f32; 8][..]];
+        for size in [8, 8, 4, 8] {
+            renderer
+                .set_object_position_metadata_unit_to_process(Samples::new(size).unwrap())
+                .unwrap();
+            for id in [1, 2] {
+                renderer.update_element_positions(id, &positions, samples).unwrap();
+            }
+            let inputs = [
+                (1, PlanarBufferRef::new(&first, 1, samples).unwrap()),
+                (2, PlanarBufferRef::new(&second, 1, samples).unwrap()),
+            ];
+            let mut left = [1.0; 8];
+            let mut right = [1.0; 8];
+            let mut channels = [&mut left[..], &mut right[..]];
+            let mut output = PlanarBufferMut::new(&mut channels, 2, samples).unwrap();
+            renderer.render(&inputs, &mut output).unwrap();
+            for sample in left.into_iter().chain(right) {
+                assert!((sample - 0.75 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+            }
+        }
     }
 
     #[gtest]
