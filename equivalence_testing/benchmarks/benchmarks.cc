@@ -653,6 +653,61 @@ BENCHMARK_CAPTURE(RenderDynamicObjectsTo9_1_6, oar, RendererEngine::kOar)
 BENCHMARK_CAPTURE(RenderDynamicObjectsTo9_1_6, roar, RendererEngine::kRoar)
     ->Arg(100);
 
+// Keep the paired benchmark's trajectories but submit one object per
+// element. The 16-object case matches the paired object count at the default
+// frame size. Shorter frames exercise higher metadata submission rates.
+void RenderDynamicMonoObjectsTo9_1_6(benchmark::State& state,
+                                    RendererEngine engine) {
+  const size_t num_objects = state.range(0);
+  const uint32_t frame_size = state.range(1);
+  const int64_t num_frames = state.range(2);
+  constexpr size_t kNumTrajectorySteps = 16;
+  constexpr uint32_t kOutputChannels = 16;  // 9.1.6
+  ABSL_CHECK_EQ(num_objects % 2, 0u);
+
+  const roar_config_t config = {
+      .target_layout = ck_roar_layout_916,
+      .samples_per_channel = frame_size,
+      .sampling_rate = kDefaultSampleRate,
+  };
+  auto renderer = RendererInstance::Create(engine, config);
+  ABSL_CHECK(renderer != nullptr);
+  const int group_id = renderer->AddAudioGroup();
+  ABSL_CHECK_GE(group_id, 0);
+
+  auto input = AudioBlock::CreateInput(/*channels=*/1, frame_size);
+  const auto element_ids = SetupObjectElements(
+      *renderer, group_id, num_objects, CreateObjectConfig(/*num_objects=*/1),
+      &input.block);
+  const auto pairs = CreateMovingObjectPairTrajectoryUnitDistance(
+      num_objects / 2, kNumTrajectorySteps, frame_size);
+  std::vector<std::vector<roar_metadata_t>> trajectory(kNumTrajectorySteps);
+  for (size_t step = 0; step < pairs.size(); ++step) {
+    trajectory[step].reserve(num_objects);
+    for (const auto& pair : pairs[step]) {
+      const auto& positions = pair.object_positions;
+      for (uint32_t i = 0; i < positions.num_objects; ++i) {
+        trajectory[step].push_back(
+            CreateObjectMetadata({positions.polar_positions[i]}, frame_size));
+      }
+    }
+  }
+
+  auto output = AudioBlock::CreateOutput(kOutputChannels, frame_size);
+  RunTrajectoryRenderLoop(state, *renderer, input.block, output.block,
+                          element_ids, trajectory, num_frames, frame_size);
+}
+BENCHMARK_CAPTURE(RenderDynamicMonoObjectsTo9_1_6, oar, RendererEngine::kOar)
+    ->Args({16, kDefaultFrameSize, 100})
+    ->Args({16, 480, 100})
+    ->Args({64, 480, 100})
+    ->Args({128, 480, 100});
+BENCHMARK_CAPTURE(RenderDynamicMonoObjectsTo9_1_6, roar, RendererEngine::kRoar)
+    ->Args({16, kDefaultFrameSize, 100})
+    ->Args({16, 480, 100})
+    ->Args({64, 480, 100})
+    ->Args({128, 480, 100});
+
 // Object-based input (8 pairs / 16 objects) moving through near-field and
 // blended distance zones (0.0..1.0, exercising DBAP and VBAP+DBAP blending)
 // rendered to 9.1.6 loudspeakers (OLR backend).
