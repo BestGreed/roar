@@ -24,7 +24,7 @@ use crate::common::definitions::{
 };
 use crate::renderer::audio_renderer_api::AudioRenderer;
 use crate::utility::oar_utils::cartesian_to_polar_sector_float32;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 /// An individual item in an audio element's position metadata queue.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,7 +53,7 @@ pub struct ElementPositionsContext {
 /// Adheres strictly to zero dynamic heap allocations in the real-time `render()` loop,
 /// slicing planar input slices (`&inputs[ch][offset..offset + sub_samples]`) without copying.
 pub struct AudioElementsRenderer {
-    active_elements: HashMap<u32, AudioElementConfig>,
+    // Each registered element owns a context, even when its metadata queue is empty.
     positions_queues: BTreeMap<u32, ElementPositionsContext>,
     sub_frame_samples: Option<Samples>,
     sub_out_buffer: Vec<f32>,
@@ -66,7 +66,6 @@ pub struct AudioElementsRenderer {
 impl std::fmt::Debug for AudioElementsRenderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AudioElementsRenderer")
-            .field("active_elements", &self.active_elements)
             .field("positions_queues", &self.positions_queues)
             .field("sub_frame_samples", &self.sub_frame_samples)
             .field(
@@ -80,7 +79,6 @@ impl std::fmt::Debug for AudioElementsRenderer {
 impl Clone for AudioElementsRenderer {
     fn clone(&self) -> Self {
         Self {
-            active_elements: self.active_elements.clone(),
             positions_queues: self.positions_queues.clone(),
             sub_frame_samples: self.sub_frame_samples,
             sub_out_buffer: Vec::new(),
@@ -112,7 +110,6 @@ impl AudioElementsRenderer {
         let samples_val = sub_frame_samples.map(|s| s.value() as usize).unwrap_or(0);
         let req_size = num_out_channels.get() * samples_val;
         Self {
-            active_elements: HashMap::new(),
             positions_queues: BTreeMap::new(),
             sub_frame_samples,
             sub_out_buffer: vec![0.0; req_size],
@@ -147,7 +144,6 @@ impl AudioElementsRenderer {
         let samples_val = sub_frame_samples.map(|s| s.value() as usize).unwrap_or(0);
         let req_size = num_out_channels.get() * samples_val;
         Self {
-            active_elements: HashMap::new(),
             positions_queues: BTreeMap::new(),
             sub_frame_samples,
             sub_out_buffer: vec![0.0; req_size],
@@ -172,10 +168,9 @@ impl AudioElementsRenderer {
     ///
     /// Returns `OarError::InvalidParameter` if the element ID is already registered.
     pub fn add_element(&mut self, id: u32, config: &AudioElementConfig) -> Result<(), OarError> {
-        if self.active_elements.contains_key(&id) {
+        if self.positions_queues.contains_key(&id) {
             return Err(OarError::InvalidParameter);
         }
-        self.active_elements.insert(id, *config);
         self.positions_queues.insert(
             id,
             ElementPositionsContext {
@@ -197,13 +192,12 @@ impl AudioElementsRenderer {
     /// Returns `OarError::InvalidParameter` if `id` is not registered, or propagates any error
     /// from the underlying sub-renderer.
     pub fn remove_element(&mut self, id: u32) -> Result<(), OarError> {
-        if !self.active_elements.contains_key(&id) {
+        if !self.positions_queues.contains_key(&id) {
             return Err(OarError::InvalidParameter);
         }
         if let Some(ref mut sub) = self.sub_renderer {
             sub.remove_element(id)?;
         }
-        self.active_elements.remove(&id);
         self.positions_queues.remove(&id);
         Ok(())
     }
@@ -220,9 +214,7 @@ impl AudioElementsRenderer {
         positions: &ObjectPosition,
         duration: Samples,
     ) -> Result<(), OarError> {
-        if !self.active_elements.contains_key(&id) {
-            return Err(OarError::InvalidParameter);
-        }
+        let context = self.positions_queues.get_mut(&id).ok_or(OarError::InvalidParameter)?;
 
         // Convert cartesian to polar before sending to sub-renderers.
         let safe_positions = match positions {
@@ -236,7 +228,6 @@ impl AudioElementsRenderer {
             _ => positions.clone(),
         };
 
-        let context = self.positions_queues.entry(id).or_default();
         if context.positions.is_empty() {
             context.start = 0;
         }
@@ -753,6 +744,28 @@ mod test {
         let result = router.add_element(42, &config);
 
         expect_that!(result, err(eq(OarError::InvalidParameter)));
+    }
+
+    #[gtest]
+    fn empty_position_queue_remains_registered_until_removal() {
+        let mut router = AudioElementsRenderer::new(ChannelCount::new(2).unwrap(), None);
+        let config = AudioElementConfig::ObjectBased(ObjectBasedConfig::new(1, None).unwrap());
+        let pos =
+            ObjectPosition::Polar(vec![PolarCoordinate::new_from_floats(0.0, 0.0, 1.0).unwrap()]);
+        let duration = Samples::new(4).unwrap();
+        router.add_element(10, &config).unwrap();
+        router.update_element_positions(10, &pos, duration).unwrap();
+        router.elapser_tick(4);
+
+        expect_that!(router.add_element(10, &config), err(eq(OarError::InvalidParameter)));
+        router.update_element_positions(10, &pos, duration).unwrap();
+        router.remove_element(10).unwrap();
+        expect_that!(
+            router.update_element_positions(10, &pos, duration),
+            err(eq(OarError::InvalidParameter))
+        );
+        router.add_element(10, &config).unwrap();
+        expect_true!(router.positions_queues[&10].positions.is_empty());
     }
 
     #[gtest]
