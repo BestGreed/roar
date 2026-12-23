@@ -468,6 +468,19 @@ impl AudioElementsRenderer {
                 }
             }
 
+            // Metadata was dispatched above. Keep the final queue tick below.
+            if processed_samples == 0
+                && current_unit_samples == total_samples
+                && self.mono_position.is_some()
+                && inputs.num_channels() == 1
+                && self.fixed_block_samples.is_some_and(|n| n.value() as usize == total_samples)
+                && let Some(ref mut sub) = self.sub_renderer
+            {
+                sub.render(inputs, output)?;
+                processed_samples += current_unit_samples;
+                continue;
+            }
+
             // 2. Zero-allocation input slicing via &[ch][offset..offset + sub_samples]
             let mut stack_sub_inputs: [&[f32]; MAX_STACK_CHANNELS] = [&[]; MAX_STACK_CHANNELS];
             for (i, sub_input) in
@@ -721,6 +734,36 @@ mod test {
             router.elapser_tick(4);
             assert_eq!(router.mono_position.as_ref().unwrap().as_ptr(), storage);
         }
+    }
+
+    #[gtest]
+    fn forwards_whole_mono_blocks_and_advances_metadata_before_subframes() {
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mock = Box::new(SharedMockRenderer::new(state.clone()));
+        let block = Samples::new(4).unwrap();
+        let mut router = AudioElementsRenderer::with_fixed_block_backend(
+            mock,
+            ChannelCount::new(1).unwrap(),
+            block,
+            block,
+        );
+        let config = AudioElementConfig::ObjectBased(ObjectBasedConfig::new(1, None).unwrap());
+        router.add_element(10, &config).unwrap();
+        let positions =
+            ObjectPosition::Polar(vec![PolarCoordinate::new_from_floats(0.0, 0.0, 1.0).unwrap()]);
+        router.update_element_positions(10, &positions, block).unwrap();
+        let inputs = [&[1.0, 2.0, 3.0, 4.0][..]];
+        let mut output = [0.0; 4];
+        let mut slices = [&mut output[..]];
+        let mut out = PlanarBufferMut::new(&mut slices, 1, block).unwrap();
+        router.render(PlanarBufferRef::new(&inputs, 1, block).unwrap(), &mut out).unwrap();
+        assert!(router.positions_queues[&10].positions.is_empty());
+        router.set_sub_frame_samples(Some(Samples::new(2).unwrap()));
+        router.render(PlanarBufferRef::new(&inputs, 1, block).unwrap(), &mut out).unwrap();
+        assert_eq!(
+            state.lock().unwrap().renders,
+            vec![vec![1.0, 2.0, 3.0, 4.0], vec![1.0, 2.0], vec![3.0, 4.0]]
+        );
     }
 
     #[gtest]
