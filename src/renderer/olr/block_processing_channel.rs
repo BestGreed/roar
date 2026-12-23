@@ -68,29 +68,31 @@ impl BlockProcessingChannel {
     /// * `coordinate` - The 3D polar coordinate of the audio object.
     /// * `duration` - The duration in samples for which this metadata is valid.
     ///
+    /// Duration-only positions cannot refer to already rendered audio. After
+    /// a gap, resume at the next render offset, retaining any queued lead.
+    ///
     /// # Errors
     ///
-    /// Returns `OarError::InvalidParameter` if a metadata underrun occurs (i.e., the added
-    /// metadata is for a timeframe that has already been rendered).
+    /// Returns `OarError::InvalidParameter` if the end sample would overflow.
     pub fn add_metadata(
         &mut self,
         sample_rate: SampleRate,
         coordinate: PolarCoordinate,
         duration: Samples,
     ) -> Result<(), OarError> {
-        if self.accumulated_duration < self.current_render_offset {
-            // Metadata underrun: metadata is for the past.
-            return Err(OarError::InvalidParameter);
-        }
+        let start = self.accumulated_duration.max(self.current_render_offset);
+        let end = start
+            .checked_add(u64::from(u32::from(duration)))
+            .ok_or(OarError::InvalidParameter)?;
 
         self.metadata_blocks.push_back(StoredMetadataBlock {
             sample_rate,
             coordinate,
-            start_sample: self.accumulated_duration,
+            start_sample: start,
             duration,
         });
 
-        self.accumulated_duration += u32::from(duration) as u64;
+        self.accumulated_duration = end;
         Ok(())
     }
 
@@ -192,7 +194,7 @@ mod test {
     }
 
     #[gtest]
-    fn test_block_processing_channel_add_metadata_past_offset_returns_error() {
+    fn test_block_processing_channel_resumes_after_gap_and_preserves_queued_lead() {
         let mut chan = BlockProcessingChannel::new(Arc::new(VogPanner));
         let coord = PolarCoordinate::new_from_floats(0.0, 0.0, 1.0).unwrap();
         let input = [1.0; 10];
@@ -205,7 +207,16 @@ mod test {
         let result =
             chan.add_metadata(SampleRate::new(48000).unwrap(), coord, Samples::new(5).unwrap());
 
-        expect_that!(result, eq(Err(OarError::InvalidParameter)));
+        assert_ok!(result);
+        expect_eq!(chan.metadata_blocks[0].start_sample, 10);
+        chan.add_metadata(SampleRate::new(48000).unwrap(), coord, Samples::new(5).unwrap())
+            .unwrap();
+        expect_eq!(chan.metadata_blocks[1].start_sample, 15);
+        expect_eq!(chan.accumulated_duration, 20);
+        chan.process(SampleRate::new(48000).unwrap(), 10, &input, &mut output).unwrap();
+        for val in out_ch0 {
+            expect_that!(val, near(1.0, EPSILON));
+        }
     }
 
     #[gtest]
