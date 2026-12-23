@@ -87,6 +87,11 @@ impl FixedGainsBlock {
         }
 
         let in_slice = &input[samples_range.clone()];
+        // The channel has already advanced its metadata. Skip only exact
+        // silence inside this block's overlap, after validating the output.
+        if in_slice.iter().all(|&sample| sample == 0.0) {
+            return Ok(());
+        }
         for i in 0..self.num_gains {
             let gain = self.gains[i];
             // Skip inactive output channels (such as LFE or unlit VBAP speakers) to avoid
@@ -172,6 +177,11 @@ impl InterpGainsBlock {
         let inv_transition_len = if transition_len > 0.0 { 1.0 / transition_len } else { 0.0 };
 
         let in_slice = &input[samples_range.clone()];
+        // The channel has already advanced its metadata. Skip only exact
+        // silence inside this block's overlap, after validating the output.
+        if in_slice.iter().all(|&sample| sample == 0.0) {
+            return Ok(());
+        }
         let state_start = states_range.start;
 
         for i in 0..self.num_gains {
@@ -259,6 +269,23 @@ mod test {
     use googletest::prelude::*;
 
     const EPSILON: f32 = 1e-4;
+
+    #[gtest]
+    fn silent_overlap_preserves_the_mix_and_still_validates_output() {
+        let mut fixed = FixedGainsBlock::new(1, 3, &[1.0]);
+        let mut ramp = InterpGainsBlock::new(1, 3, Some(&[0.0]), Some(&[1.0]), 1);
+        let input = [1.0, 0.0, -0.0, 1.0];
+        let mut mix = [0.25; 4];
+        let mut channels = [&mut mix[..]];
+        let mut output = PlanarBufferMut::new(&mut channels, 1, Samples::new(4).unwrap()).unwrap();
+        fixed.process(0, &input, 4, &mut output).unwrap();
+        ramp.process(0, &input, 4, &mut output).unwrap();
+        let mut invalid = FixedGainsBlock::new(1, 3, &[1.0, 1.0]);
+        assert_eq!(invalid.process(0, &input, 4, &mut output), Err(OarError::InvalidParameter));
+        let mut invalid = InterpGainsBlock::new(1, 3, None, Some(&[1.0, 1.0]), 2);
+        assert_eq!(invalid.process(0, &input, 4, &mut output), Err(OarError::InvalidParameter));
+        assert_eq!(mix, [0.25; 4]);
+    }
 
     #[gtest]
     fn test_fixed_gains_block_applies_gains_to_overlapping_samples() {
