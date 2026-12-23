@@ -557,15 +557,21 @@ impl RoarRenderer {
             return Err(OarError::InvalidParameter);
         }
 
+        // Search sorted input IDs without changing the accumulation order.
+        // For unsorted or duplicate IDs, preserve first-match semantics.
+        let ordered = inputs.windows(2).all(|pair| pair[0].0 < pair[1].0);
+        let input_for = |id| {
+            if ordered {
+                inputs.binary_search_by_key(&id, |(key, _)| *key).ok().map(|i| inputs[i].1)
+            } else {
+                inputs.iter().find(|(key, _)| *key == id).map(|&(_, data)| data)
+            }
+        };
         // Validate that all active elements have inputs provided with correct channel count
         for &id in &self.active_element_ids {
             let config = self.active_elements.get(&id).ok_or(OarError::InvalidParameter)?;
             let expected_chans = config.channels().get();
-            let elem_input = inputs
-                .iter()
-                .find(|(eid, _)| *eid == id)
-                .map(|&(_, data)| data)
-                .ok_or(OarError::InvalidParameter)?;
+            let elem_input = input_for(id).ok_or(OarError::InvalidParameter)?;
             if elem_input.num_channels() != expected_chans {
                 return Err(OarError::InvalidParameter);
             }
@@ -598,11 +604,7 @@ impl RoarRenderer {
                 if let Some(elem_id) = active_rdr.element_id {
                     // Individual renderer (restricted element in binaural output, or loudspeaker
                     // output)
-                    let elem_input = inputs
-                        .iter()
-                        .find(|(eid, _)| *eid == elem_id)
-                        .map(|&(_, data)| data)
-                        .ok_or(OarError::InvalidParameter)?;
+                    let elem_input = input_for(elem_id).ok_or(OarError::InvalidParameter)?;
                     active_rdr.renderer.render(elem_input, &mut renderer_scratch_buf)?;
                     if let Some(gains) = self.element_gains.get_mut(&elem_id) {
                         for param in gains.values_mut() {
@@ -645,11 +647,7 @@ impl RoarRenderer {
                         };
 
                         if element_to_group.get(&id) == Some(&group_id) && is_binaural_route {
-                            let elem_input = inputs
-                                .iter()
-                                .find(|(eid, _)| *eid == id)
-                                .map(|&(_, data)| data)
-                                .ok_or(OarError::InvalidParameter)?;
+                            let elem_input = input_for(id).ok_or(OarError::InvalidParameter)?;
                             for c in 0..elem_input.num_channels() {
                                 let chan = elem_input.channel(c);
                                 if input_idx < MAX_SUPPORTED_NUM_INPUT_CHANNELS {
@@ -895,6 +893,36 @@ mod test {
     use crate::common::config::{BinauralFilterProfile, ElementRenderingConfig};
     use crate::common::definitions::{ChannelBasedConfig, InputLayout, SampleRate};
     use googletest::prelude::*;
+
+    #[gtest]
+    fn sparse_inputs_preserve_first_match_and_allow_arbitrary_order() {
+        let samples = Samples::new(4).unwrap();
+        let config =
+            Config::new(OutputLayout::Stereo, samples, SampleRate::new(48000).unwrap()).unwrap();
+        let mut renderer = RoarRenderer::create(&config).unwrap();
+        let group = renderer.add_audio_group().unwrap();
+        let cfg = AudioElementConfig::ChannelBased(ChannelBasedConfig {
+            layout: InputLayout::Stereo,
+            downmix_info: None,
+            rendering_config: None,
+        });
+        renderer.add_element(group, 9001, &cfg).unwrap();
+        renderer.add_element(group, 2, &cfg).unwrap();
+        let a = [&[0.25; 4][..], &[0.0; 4][..]];
+        let b = [&[0.0; 4][..], &[0.5; 4][..]];
+        let low = (2, PlanarBufferRef::new(&a, 2, samples).unwrap());
+        let high = (9001, PlanarBufferRef::new(&b, 2, samples).unwrap());
+        let duplicate = (2, high.1);
+        for inputs in [&[low, high][..], &[high, low], &[low, duplicate, high]] {
+            let mut left = [0.0; 4];
+            let mut right = [0.0; 4];
+            let mut channels = [&mut left[..], &mut right[..]];
+            let mut output = PlanarBufferMut::new(&mut channels, 2, samples).unwrap();
+            renderer.render(inputs, &mut output).unwrap();
+            assert_eq!(left, [0.25; 4]);
+            assert_eq!(right, [0.5; 4]);
+        }
+    }
 
     #[gtest]
     fn update_element_gain_for_binaural_element_does_not_queue_individual_element_gains() {
