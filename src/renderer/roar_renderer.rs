@@ -411,11 +411,18 @@ impl RoarRenderer {
             AudioElementConfig::SceneBased(_) => {
                 Box::new(EarRenderer::with_output_layout(target_layout))
             }
-            AudioElementConfig::ObjectBased(_obc) => Box::new(ObjectRenderer::new(
-                target_layout,
-                self.config.sample_rate(),
-                self.config.samples_per_channel(),
-            )?),
+            AudioElementConfig::ObjectBased(obc) => {
+                let object = ObjectRenderer::new(
+                    target_layout,
+                    self.config.sample_rate(),
+                    self.config.samples_per_channel(),
+                )?;
+                if obc.num_objects().get() == 1 {
+                    Box::new(object.with_initialized_output())
+                } else {
+                    Box::new(object)
+                }
+            }
         };
 
         let router = AudioElementsRenderer::with_backend(

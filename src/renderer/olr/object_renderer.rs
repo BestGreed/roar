@@ -46,9 +46,16 @@ pub struct ObjectRenderer {
     max_block_size: usize,
     output_channels: usize,
     offset: u64,
+    initialized_output: bool,
 }
 
 impl ObjectRenderer {
+    /// Accumulate into a buffer initialized by the caller on every render.
+    pub(crate) fn with_initialized_output(mut self) -> Self {
+        self.initialized_output = true;
+        self
+    }
+
     /// Creates a new `ObjectRenderer` for the specified target output layout.
     ///
     /// # Arguments
@@ -74,6 +81,7 @@ impl ObjectRenderer {
             max_block_size: max_block_size.value() as usize,
             output_channels,
             offset: 0,
+            initialized_output: false,
         })
     }
 }
@@ -144,7 +152,9 @@ impl AudioRenderer for ObjectRenderer {
             return Err(OarError::InvalidParameter);
         }
 
-        output.fill(0.0);
+        if !self.initialized_output {
+            output.fill(0.0);
+        }
 
         let mut global_chan_idx = 0;
         for element in &mut self.elements {
@@ -222,7 +232,7 @@ mod test {
 
         let input_data = [10.0f32; 8];
         let inputs = [&input_data[..]];
-        let mut output = [0.0f32; 16];
+        let mut output = [1.0f32; 16];
         let (chunks, _) = output.as_chunks_mut::<8>();
         let (left, right) = chunks.split_at_mut(1);
         let mut out_slices = [&mut left[0][..], &mut right[0][..]];
