@@ -43,7 +43,9 @@ struct StoredMetadataBlock {
 pub struct BlockProcessingChannel {
     interpreter: InterpretObjectMetadata,
     metadata_blocks: VecDeque<StoredMetadataBlock>,
-    processing_queue: VecDeque<ProcessingBlockVariant>,
+    // Refill consumes metadata only when the current block is exhausted.
+    // The metadata FIFO remains independent and retains all queued lookahead.
+    current_block: Option<ProcessingBlockVariant>,
     accumulated_duration: u64,
     current_render_offset: u64,
 }
@@ -54,7 +56,7 @@ impl BlockProcessingChannel {
         BlockProcessingChannel {
             interpreter: InterpretObjectMetadata::new(gain_calculator),
             metadata_blocks: VecDeque::with_capacity(METADATA_QUEUE_CAPACITY),
-            processing_queue: VecDeque::with_capacity(METADATA_QUEUE_CAPACITY),
+            current_block: None,
             accumulated_duration: 0,
             current_render_offset: 0,
         }
@@ -94,8 +96,8 @@ impl BlockProcessingChannel {
         Ok(())
     }
 
-    fn refill_processing_queue(&mut self, start_sample: u64) -> Result<(), OarError> {
-        while self.processing_queue.is_empty() {
+    fn refill_current_block(&mut self, start_sample: u64) -> Result<(), OarError> {
+        while self.current_block.is_none() {
             let Some(stored) = self.metadata_blocks.pop_front() else {
                 break;
             };
@@ -111,7 +113,7 @@ impl BlockProcessingChannel {
                 stored.start_sample,
                 stored.duration,
             )? {
-                self.processing_queue.push_back(block);
+                self.current_block = Some(block);
             }
         }
         Ok(())
@@ -145,18 +147,18 @@ impl BlockProcessingChannel {
 
         self.current_render_offset = end_sample;
 
-        self.refill_processing_queue(start_sample)?;
+        self.refill_current_block(start_sample)?;
 
-        while let Some(block) = self.processing_queue.front_mut() {
+        while let Some(block) = self.current_block.as_mut() {
             let last_sample = block.last_sample();
 
             block.process(start_sample, input, num_samples, output)?;
 
             if last_sample < end_sample {
-                self.processing_queue.pop_front();
-                let _ = self.refill_processing_queue(start_sample);
+                self.current_block = None;
+                let _ = self.refill_current_block(start_sample);
             } else if last_sample == end_sample {
-                self.processing_queue.pop_front();
+                self.current_block = None;
                 break;
             } else {
                 break;
@@ -206,6 +208,32 @@ mod test {
             chan.add_metadata(SampleRate::new(48000).unwrap(), coord, Samples::new(5).unwrap());
 
         expect_that!(result, eq(Err(OarError::InvalidParameter)));
+    }
+
+    #[gtest]
+    fn partial_block_keeps_lookahead_until_the_next_render_crosses_the_boundary() {
+        let mut chan = BlockProcessingChannel::new(Arc::new(VogPanner));
+        let rate = SampleRate::new(48000).unwrap();
+        for azimuth in [0.0, 30.0] {
+            let coord = PolarCoordinate::new_from_floats(azimuth, 0.0, 1.0).unwrap();
+            chan.add_metadata(rate, coord, Samples::new(5).unwrap()).unwrap();
+        }
+
+        let render = |chan: &mut BlockProcessingChannel, offset, len| {
+            let mut out = vec![0.0; len];
+            let mut slices = [&mut out[..]];
+            let samples = Samples::new(len as u32).unwrap();
+            let mut output = PlanarBufferMut::new(&mut slices, 1, samples).unwrap();
+            chan.process(rate, offset, &vec![1.0; len], &mut output).unwrap();
+            expect_eq!(out, vec![1.0; len]);
+        };
+        render(&mut chan, 0, 3);
+        expect_true!(chan.current_block.is_some());
+        expect_eq!(chan.metadata_blocks.len(), 1);
+
+        render(&mut chan, 3, 7);
+        expect_true!(chan.current_block.is_none());
+        expect_true!(chan.metadata_blocks.is_empty());
     }
 
     #[gtest]
